@@ -14,6 +14,7 @@ Mazza, F., Trinari, M., Sepali, C. and Cappelli, C., 2026. Analytical Nuclear Gr
 - [Usage: `active_space_selection.py`](#usage-active_space_selectionpy)
 - [Usage: `get_pi_orbitals.py`](#usage-get_pi_orbitalspy)
 - [Usage: `combine_alter_files.py`](#usage-combine_alter_filespy)
+- [Usage: `check_active_space.py`](#usage-check_active_spacepy)
 - [How it works](#how-it-works)
 - [Tests](#tests)
 - [Notes and caveats](#notes-and-caveats)
@@ -25,13 +26,14 @@ Mazza, F., Trinari, M., Sepali, C. and Cappelli, C., 2026. Analytical Nuclear Gr
 
 Selecting the active space for a **CASSCF** (or other multi-reference) calculation is normally a manual, visual step. This repository automates the case where the *same physical* active space must be identified on many geometries of the same molecule: snapshots along a reaction path or a PES scan, or structures extracted from an MD trajectory. Between geometries, the ordering and shape of the MOs can change, so an active space selected once must be re-identified by hand on every subsequent geometry. This tool automates that re-identification, starting from an active space already selected on a reference geometry.
 
-The package provides three command-line scripts:
+The package provides four command-line scripts:
 
 | Script | Purpose |
 |---|---|
 | [`active_space_selection.py`](#usage-active_space_selectionpy) | Main tool. Aligns a reference geometry onto a target geometry, rotates the reference MOs into the target's orientation, and matches them to the target MOs by overlap, producing an OpenMolcas `ALTER` block. |
 | [`get_pi_orbitals.py`](#usage-get_pi_orbitalspy) | Ranks MOs by π-character relative to a best-fit plane through a chosen set of atoms, for identifying the π/π* active space of a (quasi-)planar aromatic system without visual inspection. |
 | [`combine_alter_files.py`](#usage-combine_alter_filespy) | Merges several partial `ALTER` files (e.g. one per independently-tracked molecular fragment) into a single `ALTER` block for the whole system. |
+| [`check_active_space.py`](#usage-check_active_spacepy) | After a CASSCF run, checks that the converged active orbitals of the target are still the same physical orbitals as in the reference(s), using the same alignment/rotation/overlap machinery as `active_space_selection.py`. Failing structures are appended to a summary file. |
 
 `active_space_selection.py` accepts either **Molden** or **OpenMolcas HDF5** (`.h5`) files as input. The two modes are numerically equivalent (see [How it works](#how-it-works)). HDF5 is faster, since it reuses the AO overlap matrix already stored in the file instead of recomputing it.
 
@@ -117,7 +119,7 @@ python -c "import orbkit.tools; print('orbkit OK:', orbkit.tools.__file__)"
 python -m pytest test/test_suite.py -v
 ```
 
-The first command must print a path ending in `.../orbkit/orbkit/tools.py`; see [Troubleshooting](#troubleshooting) otherwise. The test suite (60+ tests, no external QM software required) is the recommended way to confirm the install, including the orbkit build; see [Tests](#tests).
+The first command must print a path ending in `.../orbkit/orbkit/tools.py`; see [Troubleshooting](#troubleshooting) otherwise. The test suite (75+ tests, no external QM software required) is the recommended way to confirm the install, including the orbkit build; see [Tests](#tests).
 
 ---
 
@@ -257,6 +259,62 @@ python combine_alter_files.py \
 
 ---
 
+## Usage: `check_active_space.py`
+
+Checks the converged active space of a target calculation (typically CASSCF orbitals at a new geometry) against one or more reference calculations of the same molecule. The active space has **the same orbital indices** in the references and in the target, so only `--active_space` is needed.
+
+```
+python check_active_space.py \
+    --ref    <ref1.molden|ref1.h5> [<ref2.molden|ref2.h5> ...] \
+    --target <target.molden|target.h5> \
+    --active_space <active_orb_list> \
+    [--atoms <atom_list>] \
+    [--summary <summary_file>]
+```
+
+The reference with the lowest RMSD is aligned onto the target, its MOs are rotated, and each reference active orbital is matched one-to-one to a target orbital by overlap, exactly as in `active_space_selection.py`. A reference active orbital **fails** if:
+
+- its matched target orbital is **outside the active space**, or
+- its overlap is outside the accepted window (`|S| < 0.8` or `|S| > 1.2`, as in `active_space_selection.py`).
+
+A match to a different index **inside** the active space (e.g. `24 -> 25`) is reported but is not a failure, because the space is the same and only the order changed.
+
+### Arguments
+
+| Argument | Required | Description |
+|---|---|---|
+| `--ref` | yes | One or more reference Molden or HDF5 files (e.g. different conformers). The one with the lowest RMSD to the target is used. |
+| `--target` | yes | Single target Molden or HDF5 file (converged orbitals). |
+| `--active_space` | yes | Active orbitals (1-based), the same in references and target. Example: `19,23-27,34`. |
+| `--atoms` | no | Subset of atoms (1-based) for the Kabsch alignment. Example: `1,3-5,8`. |
+| `--summary` | no | File to which failing targets are **appended**, one line each (default `check_active_space_summary.txt` in the current directory). Nothing is written when the target passes. |
+
+### Output
+
+- stdout: alignment profile, orbital mapping, and `RESULT: CONSISTENT` / `RESULT: INCONSISTENT` with the failing orbitals.
+- Summary file (failures only), one line per target:
+
+  ```
+  FAIL  geom_042.h5  (ref: conf1.h5)  REF 19 -> TARGET 18 (0.5661, outside active space, low overlap); REF 23 -> TARGET 22 (0.8258, outside active space)
+  ```
+
+- Exit status `0` if consistent, `1` if inconsistent, `2` for any error (invalid arguments, unreadable files, …), so an error is never mistaken for a failed check in a shell loop.
+- No other files are written: the rotated reference is created in a temporary directory and deleted.
+
+### Example — checking many structures
+
+```bash
+for f in geoms/*/casscf.rasscf.h5; do
+    python check_active_space.py \
+        --ref conf1.rasscf.h5 conf2.rasscf.h5 \
+        --target "$f" \
+        --active_space 19,23-27,34 \
+        --summary failed_active_spaces.txt
+done
+```
+
+---
+
 ## How it works
 
 ### HDF5 mode internals
@@ -286,7 +344,7 @@ A single command runs the entire suite, and is the recommended way to confirm th
 python -m pytest test/test_suite.py -v
 ```
 
-All 60+ tests run against the one real QM calculation checked into `test/phenol_scf/` (a closed-shell SCF wavefunction for phenol, s/p/d basis); no external QM software is required. Coverage includes:
+All 75+ tests run against the one real QM calculation checked into `test/phenol_scf/` (a closed-shell SCF wavefunction for phenol, s/p/d basis); no external QM software is required. Coverage includes:
 
 - HDF5 file-type detection and coordinate extraction (HDF5 vs Molden agreement)
 - Rotation-block coverage (all AOs covered exactly once) and Wigner-D unitarity
@@ -295,7 +353,8 @@ All 60+ tests run against the one real QM calculation checked into `test/phenol_
 - The `--act_elect`/`--act_orb` automatic active-space feature
 - `get_pi_orbitals.py`: its purely-geometric π-character ranking is checked against the phenol active space, which was chosen independently of that script (a correctness cross-check, not a self-consistency tautology)
 - `combine_alter_files.py`: splitting the active space into two disjoint pieces, running the main script on each, and combining the results must match a single full-active-space run
-- CLI / argument-validation edge cases across all three scripts
+- `check_active_space.py`: consistent and inconsistent active spaces (Molden and HDF5 agree), summary-file append, exit status, failure criteria
+- CLI / argument-validation edge cases across all scripts
 - Determinism: repeated runs on identical inputs give byte-identical output files
 
 This single closed-shell SCF/s-p-d test case cannot exercise everything. Genuine CASSCF active spaces with fractional natural-orbital occupations, f/g basis functions, multi-reference RMSD selection, and `--atoms`-subset alignment are planned but need purpose-built QM calculations not yet part of the repository.
