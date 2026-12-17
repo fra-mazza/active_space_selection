@@ -1,6 +1,6 @@
 """
-Full test suite for active_space_selection.py, get_pi_orbitals.py, and
-combine_alter_files.py.
+Full test suite for active_space_selection.py, get_pi_orbitals.py,
+combine_alter_files.py, and check_active_space.py.
 
 Everything here runs against the single real QM calculation checked into
 test/phenol_scf/ (a closed-shell SCF wavefunction for phenol, s/p/d basis) --
@@ -22,7 +22,9 @@ Coverage:
   - combine_alter_files.py, including a round-trip check: splitting the
     active space into two disjoint pieces, running the main script on each,
     and combining the results must match a single full-active-space run
-  - CLI / argument-validation edge cases across all three scripts
+  - check_active_space.py: consistent / inconsistent active spaces (Molden
+    and HDF5 agree), summary-file append, exit status, failure criteria
+  - CLI / argument-validation edge cases across all scripts
   - Determinism: repeated runs on identical inputs give byte-identical
     output files
 
@@ -76,6 +78,7 @@ PHENOL_RING_ATOMS = "1-6"
 MAIN_SCRIPT = os.path.join(REPO_ROOT, "active_space_selection.py")
 GET_PI_ORBITALS = os.path.join(REPO_ROOT, "get_pi_orbitals.py")
 COMBINE_ALTER = os.path.join(REPO_ROOT, "combine_alter_files.py")
+CHECK_SCRIPT = os.path.join(REPO_ROOT, "check_active_space.py")
 
 
 # ═══════════════════════════ shared helpers ═══════════════════════════════
@@ -832,6 +835,32 @@ class TestActiveSpaceSelectionArgValidation:
         ])
         assert result.returncode != 0
 
+    @pytest.mark.parametrize("ref_orbs", ["19,23-27", "19,23-27,34,35"], ids=["fewer", "more"])
+    def test_ref_orbitals_count_must_match_active_space(self, tmp_path, ref_orbs):
+        """6 or 8 reference orbitals against a 7-orbital active space must be rejected."""
+        result, target_copy = run_main_script(REF_MOLDEN, TAR_MOLDEN, ref_orbs, ACTIVE_STR, tmp_path)
+        assert result.returncode == 2
+        assert "must be equal" in result.stderr
+        assert not os.path.exists(os.path.join(os.path.dirname(target_copy), "ALTER.txt"))
+
+    def test_ref_orbitals_count_checked_for_every_reference(self, tmp_path):
+        target_copy = shutil.copy(TAR_MOLDEN, tmp_path)
+        result = run([
+            sys.executable, MAIN_SCRIPT,
+            "--ref", REF_MOLDEN, TAR_MOLDEN,
+            "--target", target_copy,
+            "--ref_orbitals", f"{REF_ORBS_STR}:22-27",   # second list has 6, not 7
+            "--active_space", ACTIVE_STR,
+        ])
+        assert result.returncode == 2
+        assert f"--ref_orbitals for {TAR_MOLDEN} has 6 orbitals" in result.stderr
+
+    def test_ref_orbitals_count_checked_against_act_elect_act_orb(self, tmp_path):
+        result, _ = run_main_script(REF_MOLDEN, TAR_MOLDEN, REF_ORBS_STR, None, tmp_path,
+                                     extra_args=["--act_elect", "8", "--act_orb", "6"])
+        assert result.returncode == 2
+        assert "must be equal" in result.stderr
+
     def test_atoms_out_of_range_rejected(self, tmp_path):
         result, _ = run_main_script(REF_MOLDEN, TAR_MOLDEN, REF_ORBS_STR, ACTIVE_STR, tmp_path,
                                      extra_args=["--atoms", "9999"])
@@ -883,6 +912,140 @@ class TestDeterminism:
         with h5py.File(os.path.join(out1, "rotated.h5")) as f1, \
              h5py.File(os.path.join(out2, "rotated.h5")) as f2:
             assert np.array_equal(f1["MO_VECTORS"][()], f2["MO_VECTORS"][()])
+
+
+# ═══════════════════════ check_active_space.py ═════════════════════════════
+
+def run_check(ref, target, active_space, summary, extra_args=None):
+    refs = ref if isinstance(ref, list) else [ref]
+    cmd = [
+        sys.executable, CHECK_SCRIPT,
+        "--ref", *refs,
+        "--target", target,
+        "--active_space", active_space,
+        "--summary", str(summary),
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    return run(cmd)
+
+
+class TestCheckActiveSpaceUnit:
+
+    @staticmethod
+    def _match(ref, target, overlap):
+        from active_space_selection import is_overlap_mismatch
+        return {'ref': ref, 'target': target, 'overlap': overlap,
+                'mismatch': is_overlap_mismatch(overlap)}
+
+    def test_reordering_inside_active_space_is_not_a_failure(self):
+        from check_active_space import find_failures
+        matches = [self._match(24, 25, 0.99), self._match(25, 24, -0.98)]
+        assert find_failures(matches, [24, 25]) == []
+
+    def test_failure_reasons(self):
+        from check_active_space import find_failures
+        matches = [
+            self._match(19, 18, 0.57),   # outside + low overlap
+            self._match(23, 22, 0.83),   # outside only
+            self._match(24, 24, 0.50),   # low overlap only
+            self._match(25, 25, 0.99),   # fine
+        ]
+        failures = find_failures(matches, [19, 23, 24, 25])
+        assert [(f['ref'], f['reasons']) for f in failures] == [
+            (19, ['outside active space', 'low overlap']),
+            (23, ['outside active space']),
+            (24, ['low overlap']),
+        ]
+
+    def test_summary_line_format(self):
+        from check_active_space import find_failures, format_summary_line
+        failures = find_failures([self._match(19, 18, 0.5661)], [19])
+        line = format_summary_line("geom.h5", "ref.h5", failures)
+        assert line == ("FAIL  geom.h5  (ref: ref.h5)  "
+                        "REF 19 -> TARGET 18 (0.5661, outside active space, low overlap)\n")
+
+
+class TestCheckActiveSpaceIntegration:
+    """
+    On the phenol pair with active space 19,23-27,34 in both files, reference
+    orbitals 19 and 23 map to target 18 and 22 (cf. the ALTER produced by the
+    main script), so the check must fail on exactly those two. The subset
+    24-27 maps one-to-one onto itself and must pass.
+    """
+
+    @pytest.mark.parametrize("ref,target", [(REF_MOLDEN, TAR_MOLDEN), (REF_H5, TAR_H5)],
+                             ids=["molden", "h5"])
+    def test_inconsistent_active_space_fails(self, tmp_path, ref, target):
+        summary = tmp_path / "summary.txt"
+        result = run_check(ref, target, REF_ORBS_STR, summary)
+        assert result.returncode == 1, result.stderr
+        assert "RESULT: INCONSISTENT (2 of 7" in result.stdout
+        lines = summary.read_text().splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith(f"FAIL  {target}  (ref: {ref})")
+        assert "REF 19 -> TARGET 18" in lines[0]
+        assert "REF 23 -> TARGET 22" in lines[0]
+
+    @pytest.mark.parametrize("ref,target", [(REF_MOLDEN, TAR_MOLDEN), (REF_H5, TAR_H5)],
+                             ids=["molden", "h5"])
+    def test_consistent_active_space_passes(self, tmp_path, ref, target):
+        summary = tmp_path / "summary.txt"
+        result = run_check(ref, target, "24-27", summary, extra_args=["--atoms", PHENOL_RING_ATOMS])
+        assert result.returncode == 0, result.stderr
+        assert "RESULT: CONSISTENT" in result.stdout
+        assert not summary.exists()
+
+    def test_molden_and_h5_mappings_agree(self, tmp_path):
+        res_m = run_check(REF_MOLDEN, TAR_MOLDEN, REF_ORBS_STR, tmp_path / "s_m.txt")
+        res_h = run_check(REF_H5, TAR_H5, REF_ORBS_STR, tmp_path / "s_h.txt")
+        map_m = {r: t for r, (t, _) in parse_overlap_lines(res_m.stdout).items()}
+        map_h = {r: t for r, (t, _) in parse_overlap_lines(res_h.stdout).items()}
+        assert map_m == map_h and len(map_m) == 7
+
+    def test_summary_is_appended(self, tmp_path):
+        summary = tmp_path / "summary.txt"
+        summary.write_text("previous line\n")
+        run_check(REF_H5, TAR_H5, REF_ORBS_STR, summary)
+        run_check(REF_H5, TAR_H5, REF_ORBS_STR, summary)
+        lines = summary.read_text().splitlines()
+        assert lines[0] == "previous line"
+        assert len(lines) == 3
+
+    def test_best_reference_selected_by_rmsd(self, tmp_path):
+        """With the target itself among the references, it must be chosen (RMSD 0)."""
+        result = run_check([REF_H5, TAR_H5], TAR_H5, REF_ORBS_STR, tmp_path / "s.txt")
+        assert result.returncode == 0, result.stderr
+        assert f"Best Reference     : {TAR_H5}" in result.stdout
+
+    def test_does_not_write_next_to_target(self, tmp_path):
+        target_copy = shutil.copy(TAR_H5, tmp_path)
+        run_check(REF_H5, target_copy, REF_ORBS_STR, tmp_path / "summary.txt")
+        assert sorted(os.listdir(tmp_path)) == ["summary.txt", "target.h5"]
+
+
+class TestCheckActiveSpaceArgValidation:
+
+    def test_missing_active_space_rejected(self, tmp_path):
+        result = run([sys.executable, CHECK_SCRIPT, "--ref", REF_H5, "--target", TAR_H5])
+        assert result.returncode == 2
+
+    def test_missing_file_rejected(self, tmp_path):
+        result = run_check(str(tmp_path / "nope.h5"), TAR_H5, REF_ORBS_STR, tmp_path / "s.txt")
+        assert result.returncode == 2
+        assert "File not found" in result.stderr
+
+    def test_runtime_error_exits_2_not_1(self, tmp_path):
+        """A broken input must not be confused with an inconsistent active space."""
+        broken = tmp_path / "broken.h5"
+        broken.write_text("not an hdf5 file")
+        result = run_check(REF_H5, str(broken), REF_ORBS_STR, tmp_path / "s.txt")
+        assert result.returncode == 2
+
+    def test_mixed_input_rejected(self, tmp_path):
+        result = run_check(REF_MOLDEN, TAR_H5, REF_ORBS_STR, tmp_path / "s.txt")
+        assert result.returncode == 2
+        assert "same type" in result.stderr
 
 
 if __name__ == "__main__":

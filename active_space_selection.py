@@ -535,95 +535,134 @@ def suppress_stdout():
         finally:
             sys.stdout = old_stdout
 
-def compute_orbital_overlaps(rotated_file, target_file, ref_orbitals, active_orbitals, alter_path):
-    """Calculate and print orbital overlaps"""
+# Overlaps outside this window are flagged as a mismatch.
+OVERLAP_MIN = 0.8
+OVERLAP_MAX = 1.2
+
+
+def is_overlap_mismatch(overlap_value):
+    """True if |S| lies outside the accepted window [OVERLAP_MIN, OVERLAP_MAX]."""
+    return abs(overlap_value) < OVERLAP_MIN or abs(overlap_value) > OVERLAP_MAX
+
+
+def compute_mo_overlap_molden(rotated_file, target_file):
+    """
+    Return the MO overlap matrix mo_overlap[i, j] = <rotated_MO_i | target_MO_j>
+    computed with orbkit from two Molden files.
+    """
     from orbkit import read, analytical_integrals
-    
+
     with suppress_stdout():
         qc_rot = read.main_read(rotated_file, itype='molden', all_mo=True)
         qc_tar = read.main_read(target_file, itype='molden', all_mo=True)
-        
+
         # Compute AO overlap matrix
         ao_overlap = analytical_integrals.get_ao_overlap(
             qc_rot.geo_spec, qc_tar.geo_spec, qc_rot.ao_spec
         )
-        
+
         # Compute MO overlap matrix
         mo_overlap = analytical_integrals.get_mo_overlap_matrix(
             qc_rot.mo_spec, qc_tar.mo_spec, ao_overlap
         )
+    return mo_overlap
 
-    n_basis = mo_overlap.shape[1]
-    target_orbitals = []
-    warnings = []
-    
-    print(f"\nOrbital Overlap Analysis (Basis Functions: {n_basis}):")
-    print("  Orbital Mapping:")
+
+def match_orbitals(mo_overlap, ref_orbitals, n_candidates):
+    """
+    Greedy one-to-one assignment of each reference orbital to a target orbital.
+
+    For each reference orbital (in the given order) the target orbitals are ranked
+    by |S| and only the ``n_candidates`` best are considered; the best one not
+    already assigned to a previous reference orbital is taken.
+
+    Parameters
+    ----------
+    mo_overlap : ndarray, shape (n_mo_ref, n_mo_target)
+    ref_orbitals : list of int
+        1-based indices of the reference orbitals to match.
+    n_candidates : int
+        Number of best-overlap target orbitals considered for each reference orbital.
+
+    Returns
+    -------
+    list of dict, one per reference orbital, with keys
+        'ref', 'target'            : 1-based orbital indices
+        'overlap'                  : signed overlap <ref|target>
+        'mismatch'                 : bool, see :func:`is_overlap_mismatch`
+        'second_target', 'second_overlap' : next-ranked candidate (or None)
+        'orig_overlap'             : overlap with the target orbital of same index
+        'orig_rank'                : 1-based rank of that orbital among the
+                                     candidates (None if not among them)
+    """
+    matches = []
+    assigned = []
     for orb in ref_orbitals:
         idx = orb - 1  # Convert to 0-based index
-        # best_match = np.argmax(np.abs(mo_overlap[idx]))
-        best_matches  = np.argsort(np.abs(mo_overlap[idx]))[::-1][:len(active_orbitals)]
+        best_matches = np.argsort(np.abs(mo_overlap[idx]))[::-1][:n_candidates]
         best_match = second_best_match = None
         for j, match in enumerate(best_matches):
-            if match +1 in target_orbitals:
-                 continue
-            else:
-                 best_match = match
-                 if len(best_matches) > 1 and (j + 1) < len(best_matches):
-                     second_best_match = best_matches[j+1]
-                 target_orbitals.append(match+1)
-                 break
+            if match + 1 in assigned:
+                continue
+            best_match = match
+            if (j + 1) < len(best_matches):
+                second_best_match = best_matches[j + 1]
+            assigned.append(match + 1)
+            break
+        if best_match is None:
+            raise ValueError(
+                f"Could not assign reference orbital {orb}: all of its {n_candidates} "
+                "best-overlap target orbitals are already assigned to other reference orbitals."
+            )
 
         overlap_value = mo_overlap[idx, best_match]
-        is_mismatch = abs(overlap_value) < 0.8 or abs(overlap_value) > 1.2
-        if is_mismatch:
-             warnings.append([orb, best_match+1, overlap_value])
-             
-        map_line = f"    {orb:>3d} -> {best_match+1:<3d}  ({overlap_value:.4f})"
-        if is_mismatch:
-            second_best_text = ""
-            if second_best_match is not None:
-                second_best_text = f"Second best: {second_best_match+1} ({mo_overlap[idx, second_best_match]:.4f})"
-            
-            orig_overlap_val = mo_overlap[idx, idx]
-            try:
-                orig_rank = list(best_matches).index(idx) + 1
-                orig_text = f"Original overlap: {orig_overlap_val:.4f} (rank {orig_rank})"
-            except ValueError:
-                orig_text = f"Original overlap: {orig_overlap_val:.4f} (not in list)"
-                
+        best_list = list(best_matches)
+        matches.append({
+            'ref': orb,
+            'target': int(best_match) + 1,
+            'overlap': overlap_value,
+            'mismatch': is_overlap_mismatch(overlap_value),
+            'second_target': None if second_best_match is None else int(second_best_match) + 1,
+            'second_overlap': None if second_best_match is None else mo_overlap[idx, second_best_match],
+            'orig_overlap': mo_overlap[idx, idx],
+            'orig_rank': best_list.index(idx) + 1 if idx in best_list else None,
+        })
+    return matches
+
+
+def print_orbital_mapping(matches, n_basis):
+    """Print the reference -> target orbital mapping produced by :func:`match_orbitals`."""
+    print(f"\nOrbital Overlap Analysis (Basis Functions: {n_basis}):")
+    print("  Orbital Mapping:")
+    for m in matches:
+        map_line = f"    {m['ref']:>3d} -> {m['target']:<3d}  ({m['overlap']:.4f})"
+        if m['mismatch']:
             details = []
-            if second_best_text:
-                details.append(second_best_text)
-            details.append(orig_text)
-            map_line += f"  [!] Low Overlap. " + " | ".join(details)
+            if m['second_target'] is not None:
+                details.append(f"Second best: {m['second_target']} ({m['second_overlap']:.4f})")
+            if m['orig_rank'] is not None:
+                details.append(f"Original overlap: {m['orig_overlap']:.4f} (rank {m['orig_rank']})")
+            else:
+                details.append(f"Original overlap: {m['orig_overlap']:.4f} (not in list)")
+            map_line += "  [!] Low Overlap. " + " | ".join(details)
         print(map_line)
 
-    target_not_in_active_space = []
-    active_space_not_in_target = []
-    for targetMO in target_orbitals:
-       if targetMO not in active_orbitals:
-           target_not_in_active_space.append(targetMO)
-           
-    for activeMO in active_orbitals:
-       if activeMO not in target_orbitals:
-           active_space_not_in_target.append(activeMO)
-       
-    # Save alter file
-    with open(alter_path, 'w') as alterfile:
-       line = 'ALTER = '+str(len(active_space_not_in_target))+'; '
-       for i in range(len(active_space_not_in_target)):
-            line = line + '1 '+str(target_not_in_active_space[i])+' '+str(active_space_not_in_target[i])+'; '
-       line = line +' * Generated automatically\n'
-       if warnings != []:
-            line  = line + '* WARNING some orbitals do not match. Check manually\n'
-            for w in warnings:
-                line  = line + '* REF '+str(w[0])+'--> TARGET '+str(w[1])+'  ('+str(w[2])+')\n'
-       alterfile.write(line)
 
-    print(f"\nALTER File Content (saved to {alter_path}):")
-    print(line.rstrip())
-     
+def _alter_inputs(matches):
+    """Split match records into the (target_orbitals, warnings) lists used for ALTER."""
+    target_orbitals = [m['target'] for m in matches]
+    warnings = [[m['ref'], m['target'], m['overlap']] for m in matches if m['mismatch']]
+    return target_orbitals, warnings
+
+
+def compute_orbital_overlaps(rotated_file, target_file, ref_orbitals, active_orbitals, alter_path):
+    """Calculate and print orbital overlaps (Molden), then write the ALTER file."""
+    mo_overlap = compute_mo_overlap_molden(rotated_file, target_file)
+    matches = match_orbitals(mo_overlap, ref_orbitals, len(active_orbitals))
+    print_orbital_mapping(matches, mo_overlap.shape[1])
+    target_orbitals, warnings = _alter_inputs(matches)
+    _write_alter_file(target_orbitals, active_orbitals, warnings, alter_path)
+
 # ======================== HDF5 File Processing ================================
 
 def is_h5_file(filepath):
@@ -791,14 +830,35 @@ def _write_alter_file(target_orbitals, active_orbitals, warnings, alter_path):
     print(line.rstrip())
 
 
+def compute_mo_overlap_h5(C_rot_raw, target_h5):
+    """
+    Return mo_overlap[i, j] = <rotated_ref_MO_i | target_MO_j> computed with the
+    pre-computed AO overlap matrix stored in the target HDF5 file
+    (no analytical-integral step).
+
+    Parameters
+    ----------
+    C_rot_raw : ndarray, shape (n_mo, n_basis)
+        Rotated reference MO coefficients (row = MO, col = AO).
+    target_h5 : str
+        Path to the target OpenMolcas HDF5 file.
+    """
+    if not _H5PY_AVAILABLE:
+        raise ImportError("h5py is required to read HDF5 files: pip install h5py")
+
+    with h5py.File(target_h5, 'r') as f:
+        n_basis = int(np.sqrt(len(f['AO_OVERLAP_MATRIX'])))
+        S_AO = np.array(f['AO_OVERLAP_MATRIX']).reshape(n_basis, n_basis)
+        C_tar_raw = np.array(f['MO_VECTORS']).reshape(n_basis, n_basis)
+
+    return C_rot_raw @ S_AO @ C_tar_raw.T
+
+
 def compute_orbital_overlaps_h5(C_rot_raw, target_h5, ref_orbitals, active_orbitals,
                                  alter_path):
     """
-    Compute MO overlaps using the pre-computed AO overlap matrix stored inside
-    the target HDF5 file, then write the ALTER file.
-
-    This avoids the heavy analytical AO-overlap calculation performed by orbkit
-    when Molden files are used.
+    Compute MO overlaps using the AO overlap matrix stored inside the target
+    HDF5 file, print the orbital mapping, then write the ALTER file.
 
     Parameters
     ----------
@@ -813,59 +873,105 @@ def compute_orbital_overlaps_h5(C_rot_raw, target_h5, ref_orbitals, active_orbit
     alter_path : str
         Full path where the ALTER file will be written.
     """
-    if not _H5PY_AVAILABLE:
-        raise ImportError("h5py is required to read HDF5 files: pip install h5py")
-
-    with h5py.File(target_h5, 'r') as f:
-        n_basis = int(np.sqrt(len(f['AO_OVERLAP_MATRIX'])))
-        S_AO = np.array(f['AO_OVERLAP_MATRIX']).reshape(n_basis, n_basis)
-        C_tar_raw = np.array(f['MO_VECTORS']).reshape(n_basis, n_basis)
-
-    # mo_overlap[i, j] = <ref_MO_i | tar_MO_j>
-    mo_overlap = C_rot_raw @ S_AO @ C_tar_raw.T
-
-    target_orbitals = []
-    warnings = []
-
-    print(f"\nOrbital Overlap Analysis (Basis Functions: {n_basis}):")
-    print("  Orbital Mapping:")
-    for orb in ref_orbitals:
-        idx = orb - 1
-        best_matches = np.argsort(np.abs(mo_overlap[idx]))[::-1][:len(active_orbitals)]
-        best_match = second_best_match = None
-        for j, match in enumerate(best_matches):
-            if match + 1 not in target_orbitals:
-                best_match = match
-                if len(best_matches) > 1 and (j + 1) < len(best_matches):
-                    second_best_match = best_matches[j + 1]
-                target_orbitals.append(match + 1)
-                break
-        overlap_value = mo_overlap[idx, best_match]
-        is_mismatch = abs(overlap_value) < 0.8 or abs(overlap_value) > 1.2
-        if is_mismatch:
-            warnings.append([orb, best_match + 1, overlap_value])
-        
-        map_line = f"    {orb:>3d} -> {best_match+1:<3d}  ({overlap_value:.4f})"
-        if is_mismatch:
-            second_best_text = ""
-            if second_best_match is not None:
-                second_best_text = f"Second best: {second_best_match+1} ({mo_overlap[idx, second_best_match]:.4f})"
-            
-            orig_overlap_val = mo_overlap[idx, idx]
-            try:
-                orig_rank = list(best_matches).index(idx) + 1
-                orig_text = f"Original overlap: {orig_overlap_val:.4f} (rank {orig_rank})"
-            except ValueError:
-                orig_text = f"Original overlap: {orig_overlap_val:.4f} (not in list)"
-                
-            details = []
-            if second_best_text:
-                details.append(second_best_text)
-            details.append(orig_text)
-            map_line += f"  [!] Low Overlap. " + " | ".join(details)
-        print(map_line)
-
+    mo_overlap = compute_mo_overlap_h5(C_rot_raw, target_h5)
+    matches = match_orbitals(mo_overlap, ref_orbitals, len(active_orbitals))
+    print_orbital_mapping(matches, mo_overlap.shape[1])
+    target_orbitals, warnings = _alter_inputs(matches)
     _write_alter_file(target_orbitals, active_orbitals, warnings, alter_path)
+
+
+# ======================== Shared workflow steps ===============================
+
+def check_same_file_type(ref_files, target_file):
+    """
+    Ensure all input files are either Molden or HDF5. Returns True for HDF5.
+    """
+    all_h5 = all(is_h5_file(f) for f in ref_files) and is_h5_file(target_file)
+    all_molden = (not any(is_h5_file(f) for f in ref_files)) and (not is_h5_file(target_file))
+    if not all_h5 and not all_molden:
+        raise ValueError(
+            "All input files (--ref and --target) must be of the same type: "
+            "either all Molden (.molden) or all HDF5 (.h5/.hdf5)."
+        )
+    if all_h5 and not _H5PY_AVAILABLE:
+        raise ImportError("h5py is required to process HDF5 files: pip install h5py")
+    return all_h5
+
+
+def align_references(ref_files, tar_coords, atoms=None):
+    """
+    Kabsch-align every reference geometry onto the target geometry.
+
+    Parameters
+    ----------
+    ref_files : list of str
+    tar_coords : ndarray, shape (n_atoms, 3)
+    atoms : list of int, optional
+        1-based atom indices used for the alignment (all atoms if empty/None).
+
+    Returns
+    -------
+    rmsd_list, rotation_list : lists with one entry per reference file
+    """
+    if atoms:
+        atom_list = np.array(atoms) - 1
+    rmsd_list = []
+    rotation_list = []
+    for ref in ref_files:
+        ref_coords = extract_atom_coords(ref)
+
+        if atoms:
+            ref_coords_trimmed = ref_coords[atom_list, :]
+            tar_coords_trimmed = tar_coords[atom_list, :]
+        else:
+            ref_coords_trimmed = ref_coords
+            tar_coords_trimmed = tar_coords
+
+        # Center coordinates
+        P = ref_coords_trimmed - compute_centroid(ref_coords_trimmed)
+        Q = tar_coords_trimmed - compute_centroid(tar_coords_trimmed)
+
+        # Compute rotation matrix
+        rotation = kabsch_rotation(P, Q)
+        rotation_list.append(rotation)
+        # RMSD between the rotated reference and the target (both centered)
+        rmsd_list.append(compute_rmsd(np.dot(P, rotation), Q))
+    return rmsd_list, rotation_list
+
+
+def rotate_reference(ref_file, rotation, tar_coords, output_dir, all_h5):
+    """
+    Rotate the MO coefficients of *ref_file* into the target orientation and
+    write them, with the target coordinates, to ``rotated.h5`` / ``rotated.molden``
+    in *output_dir*.
+
+    Returns
+    -------
+    rotated_path : str
+        Path of the rotated file.
+    C_rot_raw : ndarray or None
+        Rotated coefficients (HDF5 mode only, None in Molden mode).
+    """
+    if all_h5:
+        rotation_blocks = get_rotation_blocks_from_h5(ref_file)
+        with h5py.File(ref_file, 'r') as f:
+            n = int(np.sqrt(len(f['MO_VECTORS'])))
+            C_raw = np.array(f['MO_VECTORS']).reshape(n, n)
+        C_rot_raw = rotate_mo_coefficients_h5(C_raw, rotation_blocks, rotation.T)
+        rotated_path = os.path.join(output_dir, 'rotated.h5')
+        write_rotated_h5(ref_file, rotated_path, C_rot_raw, tar_coords)
+        return rotated_path, C_rot_raw
+
+    rotated_path = os.path.join(output_dir, 'rotated.molden')
+    create_rotated_molden(ref_file, rotated_path, rotation.T, tar_coords)
+    return rotated_path, None
+
+
+def compute_mo_overlap(rotated_path, C_rot_raw, target_file, all_h5):
+    """MO overlap matrix <rotated ref | target>, dispatching on the file type."""
+    if all_h5:
+        return compute_mo_overlap_h5(C_rot_raw, target_file)
+    return compute_mo_overlap_molden(rotated_path, target_file)
 
 
 #===========================PARSING================================
@@ -1197,16 +1303,19 @@ def main():
     if len(args.ref) != len(args.ref_orbitals):
         raise ValueError("The number of files in --ref must match the number of lists in --ref_orbitals")
 
+    # Each reference orbital is matched one-to-one to a target orbital, so every
+    # --ref_orbitals list must have as many orbitals as the target active space.
+    n_active = len(args.active_space)
+    for ref_file, orbitals in zip(args.ref, args.ref_orbitals):
+        if len(orbitals) != n_active:
+            parser.error(
+                f"--ref_orbitals for {ref_file} has {len(orbitals)} orbitals "
+                f"({format_integer_list(orbitals)}), but the target active space has "
+                f"{n_active} ({format_integer_list(args.active_space)}). They must be equal."
+            )
+
     # Validate that all input files are of the same type (all HDF5 or all Molden)
-    all_h5 = all(is_h5_file(f) for f in args.ref) and is_h5_file(args.target)
-    all_molden = (not any(is_h5_file(f) for f in args.ref)) and (not is_h5_file(args.target))
-    if not all_h5 and not all_molden:
-        raise ValueError(
-            "All input files (--ref and --target) must be of the same type: "
-            "either all Molden (.molden) or all HDF5 (.h5/.hdf5)."
-        )
-    if all_h5 and not _H5PY_AVAILABLE:
-        raise ImportError("h5py is required to process HDF5 files: pip install h5py")
+    all_h5 = check_same_file_type(args.ref, args.target)
 
     print("================================================================================")
     print(f"          Molecular Orbital Alignment [Target: {args.target}]")
@@ -1223,40 +1332,12 @@ def main():
     if args.atoms:
         formatted_atoms = format_integer_list(args.atoms)
         print(f"  Alignment Atoms    : {formatted_atoms}")
-        atom_list = np.array(args.atoms) - 1
     else:
         print("  Alignment Atoms    : All")
     print("--------------------------------------------------------------------------------")
 
     tar_coords = extract_atom_coords(args.target)
-
-    rmsd_list = []
-    rotation_list = []
-    for ref in args.ref:
-
-        ref_coords = extract_atom_coords(ref)
-
-        if args.atoms:
-            ref_coords_trimmed = ref_coords[atom_list, :]
-            tar_coords_trimmed = tar_coords[atom_list, :]
-        else:
-            ref_coords_trimmed = ref_coords
-            tar_coords_trimmed = tar_coords
-        
-        # Center coordinates
-        ref_centroid = compute_centroid(ref_coords_trimmed)
-        tar_centroid = compute_centroid(tar_coords_trimmed)
-        P = ref_coords_trimmed - ref_centroid
-        Q = tar_coords_trimmed - tar_centroid
-        
-        # Compute rotation matrix
-        rotation = kabsch_rotation(P, Q)
-        rotation_list.append(rotation)
-        # Rotate the initial geometry using the rotation matrix U
-        P_rotated = np.dot(P, rotation)
-        # Compute the RMSD between the rotated initial geometry and the final geometry (both centered)
-        rmsd_value = compute_rmsd(P_rotated, Q)
-        rmsd_list.append(rmsd_value)
+    rmsd_list, rotation_list = align_references(args.ref, tar_coords, args.atoms)
 
     best_ref_index = rmsd_list.index(min(rmsd_list))
     best_ref = args.ref[best_ref_index]
@@ -1272,34 +1353,19 @@ def main():
     print(f"  RMSD to Target     : {best_rmsd:.4f} A.U.")
     print(f"  Rotation Matrix    : Saved to {rotate_path}")
 
-    if all_h5:
-        # Step 2 (HDF5): rotate MO coefficients in memory using the pre-computed
-        #                 AO basis information from the reference HDF5 file.
-        rotation_blocks = get_rotation_blocks_from_h5(best_ref)
-        with h5py.File(best_ref, 'r') as f:
-            n = int(np.sqrt(len(f['MO_VECTORS'])))
-            C_raw = np.array(f['MO_VECTORS']).reshape(n, n)
-        C_rot_raw = rotate_mo_coefficients_h5(C_raw, rotation_blocks, rotation.T)
+    # Step 2: rotate the best reference MOs into the target orientation
+    rotated_path, C_rot_raw = rotate_reference(best_ref, rotation, tar_coords, target_dir, all_h5)
+    print(f"  Rotated MO File    : Saved to {rotated_path}")
 
-        # Step 2b (HDF5): write rotated HDF5 file (analogous to rotated.molden)
-        rotated_h5_path = os.path.join(target_dir, 'rotated.h5')
-        write_rotated_h5(best_ref, rotated_h5_path, C_rot_raw, tar_coords)
-        print(f"  Rotated MO File    : Saved to {rotated_h5_path}")
+    # Step 3: MO overlaps (from the AO overlap matrix stored in the target HDF5
+    #         file, or computed analytically by orbkit for Molden input),
+    #         one-to-one mapping and ALTER file
+    mo_overlap = compute_mo_overlap(rotated_path, C_rot_raw, args.target, all_h5)
+    matches = match_orbitals(mo_overlap, best_ref_orbitals, len(args.active_space))
+    print_orbital_mapping(matches, mo_overlap.shape[1])
+    target_orbitals, warnings = _alter_inputs(matches)
+    _write_alter_file(target_orbitals, args.active_space, warnings, alter_path)
 
-        # Step 3 (HDF5): compute overlaps using the AO overlap matrix stored in
-        #                 the target HDF5 file (no heavy analytical calculation).
-        compute_orbital_overlaps_h5(
-            C_rot_raw, args.target, best_ref_orbitals, args.active_space, alter_path
-        )
-    else:
-        # Step 2 (Molden): create rotated Molden file
-        rotated_path = os.path.join(target_dir, 'rotated.molden')
-        create_rotated_molden(best_ref, rotated_path, rotation.T, tar_coords)
-        print(f"  Rotated MO File    : Saved to {rotated_path}")
-
-        # Step 3 (Molden): compute orbital overlaps via orbkit
-        compute_orbital_overlaps(rotated_path, args.target, best_ref_orbitals, args.active_space, alter_path)
-    
     print("================================================================================")
 
 if __name__ == "__main__":
