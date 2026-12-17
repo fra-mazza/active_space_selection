@@ -835,6 +835,32 @@ class TestActiveSpaceSelectionArgValidation:
         ])
         assert result.returncode != 0
 
+    @pytest.mark.parametrize("ref_orbs", ["19,23-27", "19,23-27,34,35"], ids=["fewer", "more"])
+    def test_ref_orbitals_count_must_match_active_space(self, tmp_path, ref_orbs):
+        """6 or 8 reference orbitals against a 7-orbital active space must be rejected."""
+        result, target_copy = run_main_script(REF_MOLDEN, TAR_MOLDEN, ref_orbs, ACTIVE_STR, tmp_path)
+        assert result.returncode == 2
+        assert "must be equal" in result.stderr
+        assert not os.path.exists(os.path.join(os.path.dirname(target_copy), "ALTER.txt"))
+
+    def test_ref_orbitals_count_checked_for_every_reference(self, tmp_path):
+        target_copy = shutil.copy(TAR_MOLDEN, tmp_path)
+        result = run([
+            sys.executable, MAIN_SCRIPT,
+            "--ref", REF_MOLDEN, TAR_MOLDEN,
+            "--target", target_copy,
+            "--ref_orbitals", f"{REF_ORBS_STR}:22-27",   # second list has 6, not 7
+            "--active_space", ACTIVE_STR,
+        ])
+        assert result.returncode == 2
+        assert f"--ref_orbitals for {TAR_MOLDEN} has 6 orbitals" in result.stderr
+
+    def test_ref_orbitals_count_checked_against_act_elect_act_orb(self, tmp_path):
+        result, _ = run_main_script(REF_MOLDEN, TAR_MOLDEN, REF_ORBS_STR, None, tmp_path,
+                                     extra_args=["--act_elect", "8", "--act_orb", "6"])
+        assert result.returncode == 2
+        assert "must be equal" in result.stderr
+
     def test_atoms_out_of_range_rejected(self, tmp_path):
         result, _ = run_main_script(REF_MOLDEN, TAR_MOLDEN, REF_ORBS_STR, ACTIVE_STR, tmp_path,
                                      extra_args=["--atoms", "9999"])

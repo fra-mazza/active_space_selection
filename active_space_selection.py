@@ -1303,6 +1303,17 @@ def main():
     if len(args.ref) != len(args.ref_orbitals):
         raise ValueError("The number of files in --ref must match the number of lists in --ref_orbitals")
 
+    # Each reference orbital is matched one-to-one to a target orbital, so every
+    # --ref_orbitals list must have as many orbitals as the target active space.
+    n_active = len(args.active_space)
+    for ref_file, orbitals in zip(args.ref, args.ref_orbitals):
+        if len(orbitals) != n_active:
+            parser.error(
+                f"--ref_orbitals for {ref_file} has {len(orbitals)} orbitals "
+                f"({format_integer_list(orbitals)}), but the target active space has "
+                f"{n_active} ({format_integer_list(args.active_space)}). They must be equal."
+            )
+
     # Validate that all input files are of the same type (all HDF5 or all Molden)
     all_h5 = check_same_file_type(args.ref, args.target)
 
